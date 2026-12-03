@@ -1,5 +1,5 @@
 # Manual rollback to an image that was already built: Actions tab -> rollback -> Run workflow (on main).
-# Runs scripts/rollback.sh, which re-tags the old image as "latest" with that commit's deploy bundle,
+# Runs "scripts/make-bundle.sh rollback", which re-tags the old image as "latest" with that commit's deploy bundle,
 # then waits for the blue/green release like ci.yml does. Revert the bad commit on main as well,
 # or the next push ships it again.
 name: rollback
@@ -33,11 +33,11 @@ jobs:
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::648637468459:role/onward-orders-lab-github-actions-role # Output of the 01-foundation stack; not a secret
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }} # GitHubActionsRoleArn output of the 01-foundation stack
           aws-region: eu-west-1 # Exported as AWS_REGION, which scripts/config.sh reads
           role-session-name: gha-rollback-${{ github.run_id }}
 
       - name: Roll back and wait for CodePipeline and CodeDeploy
         env:
           TARGET_COMMIT: ${{ inputs.commit }}
-        run: ./scripts/rollback.sh "$TARGET_COMMIT" --yes
+        run: ./scripts/make-bundle.sh rollback "$TARGET_COMMIT" --yes

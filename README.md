@@ -13,14 +13,12 @@ The infrastructure lives in **[AWS-onward-orders-app-infra](https://github.com/N
 | `app/templates/index.html` | Page showing full name, lab name, version, task ID, and AZ |
 | `tests/` | Unit tests that gate every build |
 | `Dockerfile` | Multi-stage, slim base image, non-root user, gunicorn |
-| `.github/workflows/ci.yml` | Unit tests on every pull request; on `main`: tests, then `scripts/build-push.sh`, then `release.yml` |
-| `.github/workflows/release.yml` | Waits for the AWS release with `scripts/wait-for-release.sh`; can also be run by hand with an image digest |
-| `.github/workflows/rollback.yml` | Manual run of `scripts/rollback.sh` from the Actions tab |
-| `scripts/config.sh` | Shared settings for the scripts (region, ECR repository, pipeline, bundle bucket and key) |
-| `scripts/build-push.sh` | Builds the image once and pushes `:<sha>` then `:latest` (the `:latest` push starts the AWS release) |
-| `scripts/make-bundle.sh` | Builds the deploy bundle: `taskdef.json` (generated from the latest ECS task definition revision of the `onward-orders-lab` family) and the commit's `appspec.yaml` |
-| `scripts/wait-for-release.sh` | Finds the CodePipeline run for the pushed image digest and waits for it: green only when CodeDeploy has finished, red if it fails or rolls back |
-| `scripts/rollback.sh` | Points `:latest` back at an already-built `:<sha>` image with a bundle holding that commit's AppSpec, then waits for the release |
+| `.github/workflows/ci.yml` | Unit tests on every pull request; on `main`: tests, then `scripts/make-bundle.sh push`, then `release.yml` |
+| `.github/workflows/release.yml` | Waits for the AWS release with `scripts/make-bundle.sh wait`; can also be run by hand with an image digest |
+| `.github/workflows/rollback.yml` | Manual run of `scripts/make-bundle.sh rollback` from the Actions tab |
+| `scripts/config.sh` | Shared settings (region, ECR repository, pipeline, bundle bucket and key) and helpers (ECR image lookup, moving `:latest`, logging) |
+| `scripts/make-bundle.sh` | Release tool. `bundle <commit> <out.zip>` (or just `<commit> <out.zip>`): builds the deploy bundle, `taskdef.json` (generated from the latest ECS task definition revision of the `onward-orders-lab` family) and the commit's `appspec.yaml`. `push`: builds the image once, pushes `:<sha>`, uploads the bundle, then pushes `:latest` (which starts the AWS release). `wait`: finds the CodePipeline run for `IMAGE_DIGEST` and waits for it: green only when CodeDeploy has finished, red if it fails or rolls back. `rollback <sha>`: points `:latest` back at an already-built `:<sha>` image with a bundle holding that commit's AppSpec, then waits |
+| `scripts/test_load.sh` | Load test through the ALB (`/cpu`), printing ECS running/desired tasks every 15 s to show auto scaling: `./scripts/test_load.sh [seconds] [workers] [cpu_seconds]` |
 | `deploy/appspec.yaml` | CodeDeploy AppSpec. `<TASK_DEFINITION>` is filled in by the pipeline. |
 
 This repo has **no task definition**. On every push to `main`, `scripts/make-bundle.sh` copies the latest active revision of the `onward-orders-lab` family from ECS (read-only fields removed, tags kept, image set to `<IMAGE1_NAME>`) and writes it as `taskdef.json` next to `appspec.yaml` at the zip root; the pipeline replaces `<IMAGE1_NAME>` with the new image URI and registers the next revision. To change CPU, memory, the health check or logs, register a new revision of the `onward-orders-lab` family (e.g. ECS console → Task definitions → Create new revision), then release (push or re-run `ci`).
@@ -39,8 +37,8 @@ Tests: `pip install -r app/requirements.txt pytest && pytest -q`
 
 - **New version:** change `RELEASE_NOTE` in `app/settings.py`, then commit and push to `main`. The GitHub Actions run stays in progress until the AWS release finishes (about 13 minutes) and turns green only when every user is on the new version. During the 5-minute canary about 10% of requests already get the new version; that is expected.
 - **Bad release and automatic rollback:** set `FORCE_UNHEALTHY = True` and push. The green tasks fail `/health`, the unhealthy-host alarm fires, and CodeDeploy rolls back. Set it back to `False` and push again.
-- **Manual rollback (after a release has finished):** Actions tab, then **rollback**, then **Run workflow** on `main` with the commit SHA to go back to. Locally: `./scripts/rollback.sh <sha>` (needs AWS credentials, plus `yq` or Python with PyYAML). The old image is redeployed through the same blue/green canary, with no rebuild. `main` still holds the bad code, so also `git revert` the bad commit or the next push ships it again. While a release is still running, stop it instead: `aws deploy stop-deployment --deployment-id <id> --auto-rollback-enabled`.
-- **Auto scaling:** `hey -z 3m -c 40 "http://<alb-dns>/cpu?seconds=1"`
+- **Manual rollback (after a release has finished):** Actions tab, then **rollback**, then **Run workflow** on `main` with the commit SHA to go back to. Locally: `./scripts/make-bundle.sh rollback <sha>` (needs AWS credentials and Python 3). The old image is redeployed through the same blue/green canary, with no rebuild. `main` still holds the bad code, so also `git revert` the bad commit or the next push ships it again. While a release is still running, stop it instead: `aws deploy stop-deployment --deployment-id <id> --auto-rollback-enabled`.
+- **Auto scaling:** `./scripts/test_load.sh 600 20` (load on `/cpu` through the ALB; prints running/desired tasks every 15 s)
 
 ## Security
 

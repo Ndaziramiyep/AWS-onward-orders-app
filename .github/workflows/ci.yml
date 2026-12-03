@@ -4,7 +4,7 @@
 #   Pushing the ":latest" tag starts EventBridge -> CodePipeline -> CodeDeploy blue/green, and the
 #   release job stays running until that finishes, so a green check means every user is on the new version.
 # AWS login is OIDC: GitHub issues a short-lived token that AWS exchanges for temporary credentials,
-# so no AWS keys are stored in this repository or in GitHub secrets. Other settings: scripts/config.sh.
+# so no AWS keys are stored anywhere. The role ARN comes from the AWS_ROLE_ARN repository secret. Other settings: scripts/config.sh.
 name: ci
 
 on:
@@ -48,7 +48,7 @@ jobs:
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::648637468459:role/onward-orders-lab-github-actions-role # Output of the 01-foundation stack; not a secret
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }} # GitHubActionsRoleArn output of the 01-foundation stack
           aws-region: eu-west-1 # Exported as AWS_REGION, which scripts/config.sh reads
           role-session-name: gha-${{ github.run_id }}
 
@@ -60,7 +60,7 @@ jobs:
         id: push
         env:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
-        run: ./scripts/build-push.sh
+        run: ./scripts/make-bundle.sh push
 
   release:
     needs: build-push
