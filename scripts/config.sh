@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared settings for the release scripts; sourced, not run. Each one can be overridden through
 # the environment. The values are outputs of the infra stacks (AWS-onward-orders-app-infra).
 # The GitHub role ARN is the AWS_ROLE_ARN repository secret, read by each workflow in .github/workflows/.
