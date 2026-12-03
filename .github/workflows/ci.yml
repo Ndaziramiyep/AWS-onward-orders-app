@@ -236,5 +236,6 @@ jobs:
   release:
     needs: build-push
     uses: ./.github/workflows/release.yml
+    secrets: inherit # A called workflow gets no secrets unless passed: it needs AWS_ROLE_ARN for the OIDC login
     with:
       image_digest: ${{ needs.build-push.outputs.image_digest }}
