@@ -1,6 +1,7 @@
 # CI/CD for the app.
-# - Pull requests: unit tests only (no AWS access).
-# - Push to main: tests -> build and push the image to ECR -> wait for the AWS release (release.yml).
+# - Every pull request and push: unit tests, secret scan (whole git history), security checks (dependencies,
+#   Python code, workflows, Dockerfile, AppSpec, scripts) and a container smoke test. No AWS access.
+# - Push to main, only if all of those pass: build and push the image to ECR -> wait for the AWS release (release.yml).
 #   Pushing the ":latest" tag starts EventBridge -> CodePipeline -> CodeDeploy blue/green, and the
 #   release job stays running until that finishes, so a green check means every user is on the new version.
 # AWS login is OIDC: GitHub issues a short-lived token that AWS exchanges for temporary credentials,
@@ -35,8 +36,178 @@ jobs:
       - run: pip install -r app/requirements.txt pytest
       - run: pytest -q
 
+  # No credentials anywhere in the git history or in committed key files. No AWS access needed.
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Scan every commit, not only the last one: a key removed later is still exposed
+
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: 8.28.0
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz gitleaks
+          ./gitleaks version
+
+      # AWS access keys, private keys, GitHub tokens and other secrets, in every commit of the history.
+      - name: No secrets in the git history
+        run: ./gitleaks git --redact --verbose --exit-code 1 .
+
+      # Files that hold credentials must never be committed, even empty or encrypted.
+      - name: No credential files committed
+        run: |
+          files="$(git ls-files | grep -iE '(^|/)(\.env(\..*)?|credentials(\.json)?|\.aws/.*|.*\.(pem|key|p12|pfx|jks|ppk)|id_(rsa|dsa|ecdsa|ed25519))$' || true)"
+          if [ -n "$files" ]; then
+            echo "Credential files are committed:"; echo "$files"; exit 1
+          fi
+          echo "OK - no credential files"
+
+  # Static security checks on the code, the dependencies, the image recipe and the workflows.
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pip-audit bandit pyyaml
+
+      # Known vulnerabilities (CVE/PYSEC) in the pinned dependencies.
+      - name: Dependency vulnerabilities
+        run: pip-audit -r app/requirements.txt
+
+      # Python security linter. Every finding is printed; only high-severity ones fail the build.
+      - name: Python code security
+        run: |
+          bandit -r app -f custom --msg-template "{relpath}:{line} {test_id} {severity}/{confidence} {msg}" --exit-zero
+          bandit -r app -q -lll
+
+      # The app is released with short-lived OIDC credentials only; workflows stay least-privilege.
+      - name: Workflow rules
+        shell: python
+        run: |
+          import glob, re, sys, yaml
+          errors = []
+          for path in sorted(glob.glob(".github/workflows/*.y*ml")):
+              text = open(path, encoding="utf-8").read()
+              wf = yaml.safe_load(text)
+              triggers = wf.get(True, wf.get("on")) or {}  # PyYAML reads the "on" key as True
+              if "permissions" not in wf:
+                  errors.append(f"{path}: no top-level 'permissions:'; the token would get the repo defaults")
+              if "pull_request_target" in triggers:
+                  errors.append(f"{path}: pull_request_target runs fork code with repository secrets")
+              static = re.compile(r"(?i)^aws[-_](access[-_]key[-_]id|secret[-_]access[-_]key|session[-_]token)$")
+              envs = [wf.get("env") or {}]
+              for job, spec in (wf.get("jobs") or {}).items():
+                  envs.append(spec.get("env") or {})
+                  for step in spec.get("steps", []) or []:
+                      envs.append(step.get("env") or {})
+                      if any(static.match(str(k)) for k in (step.get("with") or {})):
+                          errors.append(f"{path}: job {job}: passes static AWS keys to an action; use OIDC (role-to-assume)")
+              if any(static.match(str(k)) for env in envs for k in env):
+                  errors.append(f"{path}: sets static AWS key variables; use OIDC (role-to-assume)")
+              for job, spec in (wf.get("jobs") or {}).items():
+                  for step in spec.get("steps", []) or []:
+                      if "configure-aws-credentials" in str(step.get("uses", "")) \
+                              and "role-to-assume" not in (step.get("with") or {}):
+                          errors.append(f"{path}: job {job}: AWS login without role-to-assume (OIDC)")
+          if errors:
+              sys.exit("Workflow rules failed:\n" + "\n".join(errors))
+          print("OK - workflows use OIDC only and declare their permissions")
+
+      # The image runs as a non-root user, from tagged base images, with no secrets baked in.
+      # The port the app listens on matches the one CodeDeploy sends ALB traffic to.
+      - name: Image and deploy rules
+        shell: python
+        run: |
+          import re, sys, yaml
+          errors = []
+          docker = open("Dockerfile", encoding="utf-8").read()
+          lines = [l.strip() for l in docker.splitlines() if l.strip() and not l.strip().startswith("#")]
+
+          users = [l.split(None, 1)[1].strip() for l in lines if l.upper().startswith("USER ")]
+          if not users or users[-1].split(":")[0] in ("root", "0"):
+              errors.append("Dockerfile: the final stage must switch to a non-root USER")
+          stages = set()
+          for l in lines:
+              if l.upper().startswith("FROM "):
+                  parts = l.split()
+                  image = parts[1]
+                  tag = image.split("/")[-1]
+                  pinned = "@" in image or (":" in tag and not tag.endswith(":latest"))
+                  if image not in stages and not pinned:
+                      errors.append(f"Dockerfile: base image '{image}' must be pinned to a version tag, not latest")
+                  if len(parts) >= 4 and parts[2].upper() == "AS":
+                      stages.add(parts[3])
+              if l.upper().startswith("ADD ") and re.search(r"https?://", l):
+                  errors.append(f"Dockerfile: ADD from a URL ({l}); download in a RUN step and verify it")
+              if re.match(r"(?i)(ENV|ARG)\s", l) and re.search(r"(?i)(secret|password|passwd|token|api_?key|access_?key)", l):
+                  errors.append(f"Dockerfile: possible secret in '{l}'; pass secrets at run time, not in the image")
+
+          ignored = {l.strip() for l in open(".dockerignore", encoding="utf-8") if l.strip() and not l.startswith("#")}
+          for entry in (".git", ".env*"):
+              if entry not in ignored:
+                  errors.append(f".dockerignore: must exclude '{entry}' so it never reaches the build context")
+
+          spec = yaml.safe_load(open("deploy/appspec.yaml", encoding="utf-8"))
+          lb = spec["Resources"][0]["TargetService"]["Properties"]["LoadBalancerInfo"]
+          exposed = re.findall(r"(?m)^EXPOSE\s+(\d+)", docker)
+          bound = re.findall(r'"0\.0\.0\.0:(\d+)"', docker)
+          if lb.get("ContainerName") != "app":
+              errors.append("deploy/appspec.yaml: ContainerName must be 'app' (the container in the ECS task definition)")
+          if str(lb.get("ContainerPort")) not in exposed or str(lb.get("ContainerPort")) not in bound:
+              errors.append(f"deploy/appspec.yaml: ContainerPort {lb.get('ContainerPort')} does not match "
+                            f"the Dockerfile (EXPOSE {exposed}, gunicorn bind {bound})")
+
+          if errors:
+              sys.exit("Image and deploy rules failed:\n" + "\n".join(errors))
+          print("OK - non-root image, pinned base images, no baked-in secrets, ports match the AppSpec")
+
+      # Account IDs come from the active credentials or stack outputs, never typed into the code.
+      - name: No hardcoded AWS account IDs
+        run: |
+          if git grep -nP '(?<![\w.-])\d{12}(?![\w.-])' -- .github scripts app deploy Dockerfile; then
+            echo "Hardcoded AWS account ID found; look it up (aws sts get-caller-identity) instead"; exit 1
+          fi
+          echo "OK - no hardcoded account IDs"
+
+      # shellcheck is preinstalled on GitHub's Ubuntu runners. Errors only: they are real bugs.
+      - name: Shell scripts
+        run: |
+          git ls-files '*.sh' | xargs --no-run-if-empty shellcheck --severity=error
+          echo "OK - shell scripts have no errors"
+
+  # Builds the image and runs it the way ECS does, before anything is pushed.
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build --build-arg APP_VERSION=ci -t onward-orders:ci .
+      - name: Smoke test the container
+        run: |
+          docker run -d --name app -p 8080:8080 onward-orders:ci
+          for i in $(seq 1 30); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/version)" = 200 ] && break
+            sleep 1
+          done
+          # /health may be 500 on purpose (FORCE_UNHEALTHY bad-release demo), so it only has to answer.
+          health="$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/health)"
+          [ "$health" != 000 ] || { echo "The app does not answer on port 8080"; exit 1; }
+          curl -sf -o /dev/null http://localhost:8080/ || { echo "The order page (/) does not return 200"; exit 1; }
+          curl -sf http://localhost:8080/version | grep -qE '"version": ?"ci"' || { echo "/version does not report APP_VERSION"; exit 1; }
+          uid="$(docker exec app id -u)"
+          [ "$uid" != 0 ] || { echo "The container runs as root"; exit 1; }
+          echo "OK - page 200, /health $health, version ci, running as uid $uid"
+      - name: Container logs
+        if: always()
+        run: docker logs app 2>&1 | tail -50 || true
+
   build-push:
-    needs: test
+    needs: [test, secrets, security, container] # Nothing is pushed or released unless every check passes
     # The AWS role only trusts the main branch; pull requests stop after the tests
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest

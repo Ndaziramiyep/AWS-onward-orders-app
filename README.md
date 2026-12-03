@@ -13,7 +13,7 @@ The infrastructure lives in **[AWS-onward-orders-app-infra](https://github.com/N
 | `app/templates/index.html` | Page showing full name, lab name, version, task ID, and AZ |
 | `tests/` | Unit tests that gate every build |
 | `Dockerfile` | Multi-stage, slim base image, non-root user, gunicorn |
-| `.github/workflows/ci.yml` | Unit tests on every pull request; on `main`: tests, then `scripts/make-bundle.sh push`, then `release.yml` |
+| `.github/workflows/ci.yml` | On every pull request and push: unit tests, secret scan of the whole git history (gitleaks), security checks (pip-audit, bandit, workflow, Dockerfile, AppSpec and script rules) and a container smoke test. On `main`, only if all pass: `scripts/make-bundle.sh push`, then `release.yml` |
 | `.github/workflows/release.yml` | Waits for the AWS release with `scripts/make-bundle.sh wait`; can also be run by hand with an image digest |
 | `.github/workflows/rollback.yml` | Manual run of `scripts/make-bundle.sh rollback` from the Actions tab |
 | `scripts/config.sh` | Shared settings (region, ECR repository, pipeline, bundle bucket and key) and helpers (ECR image lookup, moving `:latest`, logging) |
